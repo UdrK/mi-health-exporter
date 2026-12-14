@@ -109,7 +109,7 @@ class ExportTests(unittest.TestCase):
         client = FakeClient()
         sync.sync_from_cloud(client)
         sync.sync_from_cloud(client)
-        with sqlite3.connect(sync.FITNESS_DB) as conn:
+        with contextlib.closing(sqlite3.connect(sync.FITNESS_DB)) as conn:
             self.assertEqual(conn.execute("SELECT COUNT(*) FROM hr_record").fetchone()[0], 1)
             self.assertEqual(conn.execute("SELECT watermark FROM server_request").fetchone()[0], 1)
 
@@ -159,6 +159,68 @@ class ExportTests(unittest.TestCase):
         self.assertEqual(json.loads(sync.TOKEN_FILE.read_text())["serviceToken"], "synthetic-service-token")
         if os.name == "posix":
             self.assertEqual(sync.TOKEN_FILE.stat().st_mode & 0o777, 0o600)
+
+    def test_region_timezone_and_lang_helpers(self):
+        self.assertEqual(sync.resolve_base_url("de"), "https://de.hlth.io.mi.com")
+        self.assertEqual(sync.resolve_base_url("cn"), "https://hlth.io.mi.com")
+        self.assertEqual(sync.resolve_base_url("https://custom.example.com/"), "https://custom.example.com")
+        with self.assertRaises(ValueError):
+            sync.resolve_base_url("invalid-region")
+
+        self.assertEqual(sync.parse_tz_arg("utc"), sync.timezone.utc)
+        self.assertEqual(sync.parse_tz_arg("beijing"), sync.TZ_BEIJING)
+        self.assertEqual(sync.parse_tz_arg("+01:00"), sync.timezone(sync.timedelta(hours=1)))
+        self.assertEqual(sync.normalize_lang("cn"), "zh")
+        self.assertEqual(sync.normalize_lang("en"), "en")
+        self.assertIn("Xiaomi", sync.tr("en", "login_title"))
+        self.assertIn("小米", sync.tr("zh", "login_title"))
+
+    def test_custom_timezone_csv_export(self):
+        sync.sync_from_cloud(FakeClient())
+        sync.export_all_csvs(tz=sync.timezone(sync.timedelta(hours=1)))
+        self.assertEqual(self.read_csv("hr_raw.csv")[0]["datetime"], "2030-01-01 02:05:00")
+
+    def test_qr_login_detects_eu_region_and_saves_token(self):
+        import urllib.request
+        from http.cookiejar import Cookie
+        from unittest.mock import Mock
+
+        cookie_handler = urllib.request.HTTPCookieProcessor()
+        cookie_handler.cookiejar.set_cookie(Cookie(
+            0, "serviceToken", "qr-service-token", None, False,
+            "de.hlth.io.mi.com", True, False, "/", True, True, None, True, None, None, {},
+        ))
+
+        class Response:
+            def __init__(self, obj):
+                self.obj = obj
+
+            def read(self):
+                return ("&&&START&&&" + json.dumps(self.obj)).encode()
+
+        opener = Mock()
+        opener.open.side_effect = [
+            Response({"qs": "qs_val", "callback": "https://hlth.io.mi.com/sts", "_sign": "sig"}),
+            Response({
+                "qr": "https://account.xiaomi.com/pass/qr/login?ticket=t1&dc=eu",
+                "lp": "https://eu.account.xiaomi.com/longPolling/login?ticket=t1",
+                "loginUrl": "https://eu.account.xiaomi.com/longPolling/login?ticket=t1",
+            }),
+            Response({
+                "code": 0, "location": "https://de.hlth.io.mi.com/sts?test=1",
+                "ssecurity": "qr-ssec", "userId": "12345", "cUserId": "c12345", "nonce": 9,
+            }),
+            Response({}),
+        ]
+        with patch.object(sync.urllib.request, "HTTPCookieProcessor", return_value=cookie_handler), \
+                patch.object(sync.urllib.request, "build_opener", return_value=opener), \
+                contextlib.redirect_stdout(io.StringIO()):
+            token_data = sync.qr_xiaomi_login(open_browser=False)
+
+        self.assertEqual(token_data["serviceToken"], "qr-service-token")
+        self.assertEqual(token_data["region"], "de")
+        saved = json.loads(sync.TOKEN_FILE.read_text(encoding="utf-8"))
+        self.assertEqual(saved["region"], "de")
 
 
 if __name__ == "__main__":

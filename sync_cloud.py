@@ -2,9 +2,9 @@
 # -*- coding: utf-8 -*-
 """
 Mi-Health-Exporter (sync_cloud.py)
-零第三方依赖（纯 Python 标准库）的小米运动健康云端增量同步与 CSV 导出工具。
-无需 Root、无需开启 USB 调试或手动手机备份，支持一键拉取心率、步数、卡路里、
-睡眠、血氧、压力、有效站立、体重、耳机听力及运动记录，并输出 AI-Ready 的标准 CSV。
+Zero-dependency (Python stdlib only) Xiaomi Health Cloud incremental sync & CSV/SQLite exporter.
+Supports English & Chinese (--lang en|zh), regional endpoints (--region cn|de|eu|i2|sg|ru|us),
+QR code login (--qr), and configurable timezone (--tz).
 """
 
 import argparse
@@ -20,6 +20,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import webbrowser
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -32,6 +33,128 @@ SUMMARY_DB = DATA_DIR / "fitness_summary.db"
 
 TZ_BEIJING = timezone(timedelta(hours=8))
 HLTH_BASE_URL = "https://hlth.io.mi.com"
+
+REGION_BASE_URLS = {
+    "cn": "https://hlth.io.mi.com",
+    "de": "https://de.hlth.io.mi.com",
+    "eu": "https://eu.hlth.io.mi.com",
+    "i2": "https://i2.hlth.io.mi.com",
+    "sg": "https://sg.hlth.io.mi.com",
+    "ru": "https://ru.hlth.io.mi.com",
+    "us": "https://us.hlth.io.mi.com",
+}
+
+MESSAGES = {
+    "en": {
+        "login_title": "=== Xiaomi Health Cloud (miothealth) Login ===",
+        "prompt_user": "Xiaomi account (phone / email / Xiaomi ID): ",
+        "prompt_pwd": "Xiaomi password (local MD5 only, never saved): ",
+        "login_2fa": "Secondary verification required. Use `--qr` login or open: {url}",
+        "login_failed": "Login failed: {detail}",
+        "no_service_token": "Login succeeded, but STS did not return a serviceToken.",
+        "login_saved": "[+] Login successful! Credentials saved to {path} (mode 0600).",
+        "qr_title": "=== Xiaomi QR Login (sid=miothealth) ===",
+        "qr_img_url": "QR image URL: {url}",
+        "qr_opened": "[*] Opened QR code in your browser. Scan it with Xiaomi Home / Mi Account app.",
+        "qr_open_manual": "[*] Open the QR image URL above in a browser and scan it.",
+        "qr_alt_url": "Login URL (alternative): {url}",
+        "qr_waiting": "[*] Waiting for QR confirmation (timeout 120s)...",
+        "qr_failed": "QR login failed or expired: {detail}",
+        "qr_region_detected": "[*] Detected region '{region}' from QR session (endpoint: {url}).",
+        "token_expired": "HTTP 401: serviceToken expired. Run `python3 sync_cloud.py --qr` (or `--login`) to refresh.",
+        "cloud_err": "Cloud API error: {res}",
+        "connecting": "[*] Connecting to Xiaomi Health Cloud ({url}, userId={user_id})...",
+        "pulling": "[*] Pulling incremental health data for the last {days} day(s)...",
+        "pulled": "[+] Cloud sync complete, upserted records: {stats}",
+        "exporting": "[*] Exporting timezone-adjusted CSV files to analysis/*.csv ({tz})...",
+        "exported": "[+] CSV export complete: {counts}",
+        "summary_title": "Mi-Health-Exporter · Latest Cloud Sync Summary ({tz})",
+        "latest_hr": "Heart Rate : {bpm} bpm ({dt})",
+        "latest_sleep": "Sleep      : {bed} -> {wake} | Total {h}h{m:02d}m (Deep {deep}m / Light {light}m / REM {rem}m / Avg HR {hr} bpm)",
+        "latest_steps": "Steps      : {date} total {steps:,} steps ({km:.2f} km, active {cal:.0f} kcal, as of {hm})",
+        "latest_headset": "Headset    : {dt} (high volume alert: {high})",
+        "yes": "Yes",
+        "no": "No",
+    },
+    "zh": {
+        "login_title": "=== 小米运动健康 (miothealth) 云端账号登录 ===",
+        "prompt_user": "请输入小米账号 (手机号/邮箱/小米ID): ",
+        "prompt_pwd": "请输入小米账号密码 (本地 MD5 摘要，不落盘): ",
+        "login_2fa": "触发二次安全验证，请使用 `--qr` 扫码登录或完成验证: {url}",
+        "login_failed": "登录失败: {detail}",
+        "no_service_token": "未能从 STS 回调中获取到 serviceToken",
+        "login_saved": "[+] 登录成功！凭证已保存至 {path}（文件权限 0600）",
+        "qr_title": "=== 小米运动健康 QR 扫码登录 (sid=miothealth) ===",
+        "qr_img_url": "二维码链接: {url}",
+        "qr_opened": "[*] 已在浏览器打开二维码，请使用米家 / 小米账号 App 扫码确认。",
+        "qr_open_manual": "[*] 请在浏览器中打开上方二维码链接并扫码。",
+        "qr_alt_url": "备用登录链接: {url}",
+        "qr_waiting": "[*] 等待扫码确认（超时 120 秒）...",
+        "qr_failed": "扫码登录失败或已过期: {detail}",
+        "qr_region_detected": "[*] 检测到区域 '{region}'（接口: {url}）。",
+        "token_expired": "HTTP 401: serviceToken 已过期，请运行 `python3 sync_cloud.py --qr` 或 `--login` 重新登录刷新凭证。",
+        "cloud_err": "云端接口返回错误: {res}",
+        "connecting": "[*] 正在连接小米健康云端 ({url}, userId={user_id})...",
+        "pulling": "[*] 正在拉取最近 {days} 天的云端增量健康数据...",
+        "pulled": "[+] 云端增量拉取完成，写入/更新本地数据库记录: {stats}",
+        "exporting": "[*] 正在导出时区校准后的 analysis/*.csv 文件 ({tz})...",
+        "exported": "[+] CSV 导出完成: {counts}",
+        "summary_title": "Mi-Health-Exporter · 云端实时同步最新数据速览 ({tz})",
+        "latest_hr": "❤️  最新心率记录 : {bpm} bpm ({dt})",
+        "latest_sleep": "🌙 最新睡眠记录 : {bed} -> {wake} | 总计 {h}h{m:02d}m (深睡 {deep}m / 浅睡 {light}m / REM {rem}m / 平均心率 {hr} bpm)",
+        "latest_steps": "🚶 最新单日步数 : {date} 累计 {steps:,} 步 ({km:.2f} km, 活动消耗 {cal:.0f} kcal, 截至 {hm})",
+        "latest_headset": "🎧 最新耳机记录 : {dt} (高音量告警: {high})",
+        "yes": "是 ⚠️",
+        "no": "否 ✅",
+    },
+}
+
+
+def normalize_lang(lang: str | None) -> str:
+    if not lang:
+        return "en"
+    val = lang.strip().lower()
+    if val in ("zh", "cn", "zh_cn", "zh-cn"):
+        return "zh"
+    return "en"
+
+
+def tr(lang: str, key: str, **kwargs) -> str:
+    code = normalize_lang(lang)
+    template = MESSAGES.get(code, MESSAGES["en"]).get(key, MESSAGES["en"][key])
+    return template.format(**kwargs) if kwargs else template
+
+
+def resolve_base_url(region: str | None) -> str:
+    if not region:
+        return HLTH_BASE_URL
+    r = region.strip().lower()
+    if r.startswith("http://") or r.startswith("https://"):
+        return r.rstrip("/")
+    if r not in REGION_BASE_URLS:
+        raise ValueError(f"Unknown region '{region}'. Supported: {', '.join(REGION_BASE_URLS)} or full https:// URL")
+    return REGION_BASE_URLS[r]
+
+
+def parse_tz_arg(tz_str: str | None) -> timezone:
+    if not tz_str or tz_str.strip().lower() == "local":
+        tzinfo = datetime.now().astimezone().tzinfo
+        return tzinfo if isinstance(tzinfo, timezone) else timezone(datetime.now().astimezone().utcoffset() or timedelta(0))
+    val = tz_str.strip().lower()
+    if val in ("utc", "z"):
+        return timezone.utc
+    if val in ("beijing", "cst", "cn"):
+        return TZ_BEIJING
+    sign = 1
+    if val.startswith("+"):
+        val = val[1:]
+    elif val.startswith("-"):
+        sign = -1
+        val = val[1:]
+    if ":" in val:
+        h_str, m_str = val.split(":", 1)
+        return timezone(sign * timedelta(hours=int(h_str), minutes=int(m_str)))
+    return timezone(sign * timedelta(hours=float(val)))
 
 
 class RC4Drop1024:
@@ -63,14 +186,18 @@ class RC4Drop1024:
 
 
 class XiaomiHealthCloudClient:
-    """小米运动健康云端同步客户端"""
+    """Xiaomi Health Cloud incremental sync client."""
 
-    def __init__(self, token_data: dict):
+    def __init__(self, token_data: dict, region: str | None = None, base_url: str | None = None, lang: str = "en"):
         self.user_id = str(token_data.get("userId", ""))
         self.c_user_id = str(token_data["cUserId"])
         self.service_token = str(token_data["serviceToken"])
         self.ssecurity = str(token_data["ssecurity"])
         self.sid = str(token_data.get("sid", "miothealth"))
+        self.lang = normalize_lang(lang)
+        self.locale = "zh_CN" if self.lang == "zh" else "en_US"
+        eff_region = region or token_data.get("region")
+        self.base_url = base_url.rstrip("/") if base_url else resolve_base_url(eff_region)
 
     @staticmethod
     def _gen_nonce() -> str:
@@ -110,13 +237,13 @@ class XiaomiHealthCloudClient:
         enc_params["_nonce"] = nonce
 
         body = urllib.parse.urlencode(enc_params).encode("utf-8")
-        url = HLTH_BASE_URL + uri_path
+        url = self.base_url + uri_path
         req = urllib.request.Request(url, data=body, method="POST")
         req.add_header("Content-Type", "application/x-www-form-urlencoded")
         req.add_header("X-XIAOMI-PROTOCAL-FLAG-CLI", "PROTOCAL-HTTP2")
         req.add_header(
             "Cookie",
-            f"cUserId={self.c_user_id}; serviceToken={self.service_token}; locale=zh_CN",
+            f"cUserId={self.c_user_id}; serviceToken={self.service_token}; locale={self.locale}",
         )
         req.add_header("User-Agent", "Android-3.59.1")
 
@@ -126,14 +253,12 @@ class XiaomiHealthCloudClient:
                 dec_bytes = RC4Drop1024(snonce_bytes).crypt(base64.b64decode(raw_resp))
                 res = json.loads(dec_bytes.decode("utf-8"))
                 if res.get("code") != 0:
-                    raise RuntimeError(f"云端接口返回错误: {res}")
+                    raise RuntimeError(tr(self.lang, "cloud_err", res=res))
                 return res.get("result") or {}
         except urllib.error.HTTPError as e:
             err_body = e.read().decode("utf-8", errors="replace")
             if e.code == 401:
-                raise PermissionError(
-                    "HTTP 401: serviceToken 已过期，请运行 `python3 sync_cloud.py --login` 重新登录刷新凭证。"
-                ) from e
+                raise PermissionError(tr(self.lang, "token_expired")) from e
             raise RuntimeError(f"HTTP {e.code}: {err_body}") from e
 
     def fetch_raw_by_time(self, key: str, start_time: int, end_time: int) -> list:
@@ -318,22 +443,76 @@ def init_local_dbs():
     conn_sum.close()
 
 
-def interactive_xiaomi_login() -> dict:
-    """通过小米账号通行证 (sid=miothealth) 登录获取会话凭证"""
-    print("=== 小米运动健康 (miothealth) 云端账号登录 ===")
-    user = input("请输入小米账号 (手机号/邮箱/小米ID): ").strip()
-    pwd = getpass.getpass("请输入小米账号密码 (本地 MD5 摘要，不落盘): ")
+def _parse_xiaomi_json(raw: str) -> dict:
+    if raw.startswith("&&&START&&&"):
+        raw = raw[11:]
+    return json.loads(raw)
+
+
+def _complete_sts_and_save(
+    opener,
+    cj,
+    auth_info: dict,
+    headers: dict,
+    region: str | None = None,
+    lang: str = "en",
+) -> dict:
+    ssecurity = auth_info["ssecurity"]
+    user_id = str(auth_info["userId"])
+    c_user_id = str(auth_info.get("cUserId", ""))
+    nonce = auth_info["nonce"]
+    location = auth_info["location"]
+
+    sign_str = f"nonce={nonce}&{ssecurity}"
+    client_sign = base64.b64encode(hashlib.sha1(sign_str.encode("utf-8")).digest()).decode("ascii")
+    sts_url = location + "&clientSign=" + urllib.parse.quote(client_sign)
+    opener.open(urllib.request.Request(sts_url, headers=headers), timeout=15)
+
+    service_token = ""
+    for cookie in cj.cookiejar:
+        if cookie.name == "serviceToken":
+            service_token = cookie.value
+        elif cookie.name == "cUserId" and not c_user_id:
+            c_user_id = cookie.value
+
+    if not service_token:
+        raise RuntimeError(tr(lang, "no_service_token"))
+
+    token_data = {
+        "userId": user_id,
+        "cUserId": c_user_id,
+        "serviceToken": service_token,
+        "ssecurity": ssecurity,
+        "sid": "miothealth",
+        "updatedAt": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
+    }
+    if region:
+        token_data["region"] = region.strip().lower()
+
+    fd = os.open(TOKEN_FILE, os.O_WRONLY | os.O_CREAT, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as token_file:
+        try:
+            os.chmod(TOKEN_FILE, 0o600)
+        except OSError:
+            pass
+        token_file.truncate(0)
+        json.dump(token_data, token_file, indent=2, ensure_ascii=False)
+    print(tr(lang, "login_saved", path=TOKEN_FILE))
+    return token_data
+
+
+def interactive_xiaomi_login(region: str | None = None, lang: str = "en") -> dict:
+    """Interactive Xiaomi account password login (sid=miothealth)."""
+    print(tr(lang, "login_title"))
+    user = input(tr(lang, "prompt_user")).strip()
+    pwd = getpass.getpass(tr(lang, "prompt_pwd"))
 
     cj = urllib.request.HTTPCookieProcessor()
     opener = urllib.request.build_opener(cj)
     headers = {"User-Agent": "Android-3.59.1"}
 
     url1 = "https://account.xiaomi.com/pass/serviceLogin?sid=miothealth&_json=true"
-    req1 = urllib.request.Request(url1, headers=headers)
-    raw1 = opener.open(req1, timeout=15).read().decode("utf-8")
-    if raw1.startswith("&&&START&&&"):
-        raw1 = raw1[11:]
-    info1 = json.loads(raw1)
+    info1 = _parse_xiaomi_json(opener.open(urllib.request.Request(url1, headers=headers), timeout=15).read().decode("utf-8"))
 
     pwd_hash = hashlib.md5(pwd.encode("utf-8")).hexdigest().upper()
     auth_params = {
@@ -351,54 +530,73 @@ def interactive_xiaomi_login() -> dict:
         headers=headers,
         method="POST",
     )
-    raw2 = opener.open(req2, timeout=15).read().decode("utf-8")
-    if raw2.startswith("&&&START&&&"):
-        raw2 = raw2[11:]
-    info2 = json.loads(raw2)
+    info2 = _parse_xiaomi_json(opener.open(req2, timeout=15).read().decode("utf-8"))
 
     if info2.get("code") != 0 or not info2.get("location"):
         if info2.get("notificationUrl"):
-            raise RuntimeError(
-                f"触发二次安全验证，请参考 README 填入凭证或完成验证: {info2.get('notificationUrl')}"
-            )
-        raise RuntimeError(f"登录失败: {info2.get('desc') or info2}")
+            raise RuntimeError(tr(lang, "login_2fa", url=info2.get("notificationUrl")))
+        raise RuntimeError(tr(lang, "login_failed", detail=info2.get("desc") or info2))
 
-    ssecurity = info2["ssecurity"]
-    user_id = str(info2["userId"])
-    c_user_id = str(info2.get("cUserId", ""))
-    nonce = info2["nonce"]
-    location = info2["location"]
+    return _complete_sts_and_save(opener, cj, info2, headers, region=region, lang=lang)
 
-    sign_str = f"nonce={nonce}&{ssecurity}"
-    client_sign = base64.b64encode(hashlib.sha1(sign_str.encode("utf-8")).digest()).decode("ascii")
-    sts_url = location + "&clientSign=" + urllib.parse.quote(client_sign)
-    opener.open(urllib.request.Request(sts_url, headers=headers), timeout=15)
 
-    service_token = ""
-    for cookie in cj.cookiejar:
-        if cookie.name == "serviceToken":
-            service_token = cookie.value
-        elif cookie.name == "cUserId" and not c_user_id:
-            c_user_id = cookie.value
+def qr_xiaomi_login(region: str | None = None, lang: str = "en", open_browser: bool = True) -> dict:
+    """QR code Xiaomi account login (sid=miothealth), bypassing password 2FA blocks."""
+    cj = urllib.request.HTTPCookieProcessor()
+    opener = urllib.request.build_opener(cj)
+    headers = {"User-Agent": "Android-3.59.1"}
 
-    if not service_token:
-        raise RuntimeError("未能从 STS 回调中获取到 serviceToken")
+    svc_url = "https://account.xiaomi.com/pass/serviceLogin?sid=miothealth&_json=true"
+    svc_data = _parse_xiaomi_json(opener.open(urllib.request.Request(svc_url, headers=headers), timeout=15).read().decode("utf-8"))
 
-    token_data = {
-        "userId": user_id,
-        "cUserId": c_user_id,
-        "serviceToken": service_token,
-        "ssecurity": ssecurity,
-        "sid": "miothealth",
-        "updatedAt": datetime.now(TZ_BEIJING).strftime("%Y-%m-%d %H:%M:%S"),
-    }
-    fd = os.open(TOKEN_FILE, os.O_WRONLY | os.O_CREAT, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as token_file:
-        os.chmod(TOKEN_FILE, 0o600)
-        token_file.truncate(0)
-        json.dump(token_data, token_file, indent=2, ensure_ascii=False)
-    print(f"[+] 登录成功！凭证已以明文保存至 {TOKEN_FILE}（文件权限 0600）")
-    return token_data
+    params = urllib.parse.urlencode(
+        {
+            "_qrsize": "480",
+            "qs": svc_data.get("qs", "%3Fsid%3Dmiothealth%26_json%3Dtrue"),
+            "callback": svc_data.get("callback", "https://hlth.io.mi.com/sts"),
+            "_sign": svc_data.get("_sign", ""),
+            "sid": "miothealth",
+            "_json": "true",
+        }
+    )
+    init_url = f"https://account.xiaomi.com/longPolling/loginUrl?{params}"
+    init_data = _parse_xiaomi_json(opener.open(urllib.request.Request(init_url, headers=headers), timeout=15).read().decode("utf-8"))
+
+    qr_img_url = init_data.get("qr")
+    lp_url = init_data.get("lp")
+    login_url = init_data.get("loginUrl")
+    if not lp_url or not (qr_img_url or login_url):
+        raise RuntimeError(tr(lang, "qr_failed", detail=init_data))
+
+    eff_region = region
+    if not eff_region and qr_img_url:
+        dc = urllib.parse.parse_qs(urllib.parse.urlparse(qr_img_url).query).get("dc", [""])[0].lower()
+        if dc == "eu":
+            eff_region = "de"
+        elif dc in REGION_BASE_URLS:
+            eff_region = dc
+        if eff_region:
+            print(tr(lang, "qr_region_detected", region=eff_region, url=resolve_base_url(eff_region)))
+
+    print(tr(lang, "qr_title"))
+    if qr_img_url:
+        print(tr(lang, "qr_img_url", url=qr_img_url))
+        if open_browser:
+            try:
+                webbrowser.open(qr_img_url)
+                print(tr(lang, "qr_opened"))
+            except Exception:
+                print(tr(lang, "qr_open_manual"))
+    if login_url:
+        print(tr(lang, "qr_alt_url", url=login_url))
+
+    print(tr(lang, "qr_waiting"))
+    lp_data = _parse_xiaomi_json(opener.open(urllib.request.Request(lp_url, headers=headers), timeout=120).read().decode("utf-8"))
+
+    if lp_data.get("code") != 0 or not lp_data.get("location"):
+        raise RuntimeError(tr(lang, "qr_failed", detail=lp_data))
+
+    return _complete_sts_and_save(opener, cj, lp_data, headers, region=eff_region, lang=lang)
 
 
 def sync_from_cloud(client: XiaomiHealthCloudClient, lookback_days: int = 7) -> dict:
@@ -536,8 +734,8 @@ def sync_from_cloud(client: XiaomiHealthCloudClient, lookback_days: int = 7) -> 
     return stats
 
 
-def export_all_csvs() -> dict:
-    """将本地 SQLite 数据库导出为严格校正时区（UTC+8）的标准 CSV 文件"""
+def export_all_csvs(tz: timezone = TZ_BEIJING) -> dict:
+    """Export local SQLite records to timezone-adjusted CSV files."""
     ANALYSIS_DIR.mkdir(parents=True, exist_ok=True)
     conn_fit = sqlite3.connect(FITNESS_DB)
     conn_sum = sqlite3.connect(SUMMARY_DB)
@@ -573,7 +771,7 @@ def export_all_csvs() -> dict:
         "SELECT time, value FROM step_record WHERE isDeleted=0 AND time >= ?",
         (int(time.time()) - 14 * 86400,),
     ):
-        d_str = datetime.fromtimestamp(ts, TZ_BEIJING).strftime("%Y-%m-%d")
+        d_str = datetime.fromtimestamp(ts, tz).strftime("%Y-%m-%d")
         if d_str not in step_rows:
             step_rows.setdefault(d_str, [d_str, 0, 0, 0, 0])
         if isinstance(step_rows[d_str], list):
@@ -609,8 +807,8 @@ def export_all_csvs() -> dict:
             main_seg = max(segs, key=lambda s: s.get("duration", 0)) if segs else o
             bed_ts = main_seg.get("bedtime", 0)
             wake_ts = main_seg.get("wake_up_time", 0)
-            bed_str = datetime.fromtimestamp(bed_ts, TZ_BEIJING).strftime("%Y-%m-%d %H:%M") if bed_ts else ""
-            wake_str = datetime.fromtimestamp(wake_ts, TZ_BEIJING).strftime("%Y-%m-%d %H:%M") if wake_ts else ""
+            bed_str = datetime.fromtimestamp(bed_ts, tz).strftime("%Y-%m-%d %H:%M") if bed_ts else ""
+            wake_str = datetime.fromtimestamp(wake_ts, tz).strftime("%Y-%m-%d %H:%M") if wake_ts else ""
             sleep_by_date[d_str] = [
                 d_str,
                 tot,
@@ -637,7 +835,7 @@ def export_all_csvs() -> dict:
                 continue
             wake_ts = int(o.get("wake_up_time") or ts)
             bed_ts = int(o.get("bedtime") or (wake_ts - dur * 60))
-            d_str = datetime.fromtimestamp(wake_ts, TZ_BEIJING).strftime("%Y-%m-%d")
+            d_str = datetime.fromtimestamp(wake_ts, tz).strftime("%Y-%m-%d")
             if d_str not in sleep_by_date or dur > sleep_by_date[d_str][1]:
                 sleep_by_date[d_str] = [
                     d_str,
@@ -649,8 +847,8 @@ def export_all_csvs() -> dict:
                     sleep_by_date.get(d_str, [0] * 11)[6],
                     int(o.get("avg_hr", 0)),
                     int(o.get("avg_spo2", 0)),
-                    datetime.fromtimestamp(bed_ts, TZ_BEIJING).strftime("%Y-%m-%d %H:%M"),
-                    datetime.fromtimestamp(wake_ts, TZ_BEIJING).strftime("%Y-%m-%d %H:%M"),
+                    datetime.fromtimestamp(bed_ts, tz).strftime("%Y-%m-%d %H:%M"),
+                    datetime.fromtimestamp(wake_ts, tz).strftime("%Y-%m-%d %H:%M"),
                 ]
         except Exception:
             pass
@@ -678,7 +876,7 @@ def export_all_csvs() -> dict:
                 bpm = int(json.loads(val_str).get("bpm", 0))
                 if 30 <= bpm <= 220:
                     seen_ts.add(ts)
-                    dt = datetime.fromtimestamp(ts, TZ_BEIJING)
+                    dt = datetime.fromtimestamp(ts, tz)
                     w.writerow([dt.strftime("%Y-%m-%d %H:%M:%S"), dt.strftime("%Y-%m-%d"), dt.hour, bpm])
                     counts["hr_raw"] = counts.get("hr_raw", 0) + 1
             except Exception:
@@ -697,7 +895,7 @@ def export_all_csvs() -> dict:
                 spo2 = int(json.loads(val_str).get("spo2", 0))
                 if 50 <= spo2 <= 100:
                     seen_ts.add(ts)
-                    dt = datetime.fromtimestamp(ts, TZ_BEIJING)
+                    dt = datetime.fromtimestamp(ts, tz)
                     w.writerow([dt.strftime("%Y-%m-%d %H:%M:%S"), dt.strftime("%Y-%m-%d"), dt.hour, spo2])
                     counts["spo2_raw"] = counts.get("spo2_raw", 0) + 1
             except Exception:
@@ -716,7 +914,7 @@ def export_all_csvs() -> dict:
                 st = int(json.loads(val_str).get("stress", 0))
                 if 0 < st <= 100:
                     seen_ts.add(ts)
-                    dt = datetime.fromtimestamp(ts, TZ_BEIJING)
+                    dt = datetime.fromtimestamp(ts, tz)
                     w.writerow([dt.strftime("%Y-%m-%d %H:%M:%S"), dt.strftime("%Y-%m-%d"), st])
                     counts["stress_raw"] = counts.get("stress_raw", 0) + 1
             except Exception:
@@ -728,7 +926,7 @@ def export_all_csvs() -> dict:
         for ts, weight, bmi, bfr in conn_fit.execute(
             "SELECT time, weight, bmi, bodyFatRate FROM weight_item_record WHERE isDeleted=0 ORDER BY time"
         ):
-            dt = datetime.fromtimestamp(ts, TZ_BEIJING)
+            dt = datetime.fromtimestamp(ts, tz)
             w.writerow([dt.strftime("%Y-%m-%d %H:%M"), weight, bmi or "", bfr or ""])
             counts["weight"] = counts.get("weight", 0) + 1
 
@@ -740,7 +938,7 @@ def export_all_csvs() -> dict:
         ):
             try:
                 o = json.loads(val_str)
-                dt = datetime.fromtimestamp(ts, TZ_BEIJING)
+                dt = datetime.fromtimestamp(ts, tz)
                 w.writerow([
                     dt.strftime("%Y-%m-%d %H:%M:%S"),
                     cat,
@@ -768,7 +966,7 @@ def export_all_csvs() -> dict:
                 et = int(o.get("end_time", ts))
                 dur = max(0, et - st)
                 high = bool(o.get("high", False))
-                dt = datetime.fromtimestamp(st, TZ_BEIJING)
+                dt = datetime.fromtimestamp(st, tz)
                 w.writerow([
                     dt.strftime("%Y-%m-%d %H:%M:%S"),
                     dt.strftime("%Y-%m-%d"),
@@ -787,20 +985,30 @@ def export_all_csvs() -> dict:
     return counts
 
 
-def print_latest_summary():
-    """打印最新同步后的健康状态速览"""
+def _format_tz_label(tz: timezone) -> str:
+    offset = tz.utcoffset(None) or timedelta(0)
+    total_min = int(offset.total_seconds() // 60)
+    sign = "+" if total_min >= 0 else "-"
+    total_min = abs(total_min)
+    h, m = divmod(total_min, 60)
+    return f"UTC{sign}{h}" if m == 0 else f"UTC{sign}{h:02d}:{m:02d}"
+
+
+def print_latest_summary(tz: timezone = TZ_BEIJING, lang: str = "en"):
+    """Print latest synced metrics summary."""
+    tz_label = _format_tz_label(tz)
     conn_fit = sqlite3.connect(FITNESS_DB)
     print("\n" + "=" * 62)
-    print("📊 Mi-Health-Exporter · 云端实时同步最新数据速览 (UTC+8)")
+    print(tr(lang, "summary_title", tz=tz_label))
     print("=" * 62)
 
     hr_row = conn_fit.execute(
         "SELECT time, value FROM hr_record WHERE isDeleted=0 ORDER BY time DESC LIMIT 1"
     ).fetchone()
     if hr_row:
-        dt = datetime.fromtimestamp(hr_row[0], TZ_BEIJING).strftime("%Y-%m-%d %H:%M:%S")
+        dt = datetime.fromtimestamp(hr_row[0], tz).strftime("%Y-%m-%d %H:%M:%S")
         bpm = json.loads(hr_row[1]).get("bpm")
-        print(f"❤️  最新心率记录 : {bpm} bpm ({dt})")
+        print(tr(lang, "latest_hr", bpm=bpm, dt=dt))
 
     slp_row = conn_fit.execute(
         "SELECT time, value FROM sleep_segment WHERE isDeleted=0 ORDER BY time DESC LIMIT 1"
@@ -811,18 +1019,28 @@ def print_latest_summary():
         deep = o.get("sleep_deep_duration", 0)
         light = o.get("sleep_light_duration", 0)
         rem = o.get("sleep_rem_duration", 0)
-        bed = datetime.fromtimestamp(o.get("bedtime", slp_row[0]), TZ_BEIJING).strftime("%m-%d %H:%M")
-        wake = datetime.fromtimestamp(o.get("wake_up_time", slp_row[0]), TZ_BEIJING).strftime("%m-%d %H:%M")
+        bed = datetime.fromtimestamp(o.get("bedtime", slp_row[0]), tz).strftime("%m-%d %H:%M")
+        wake = datetime.fromtimestamp(o.get("wake_up_time", slp_row[0]), tz).strftime("%m-%d %H:%M")
         print(
-            f"🌙 最新睡眠记录 : {bed} -> {wake} | 总计 {dur // 60}h{dur % 60:02d}m "
-            f"(深睡 {deep}m / 浅睡 {light}m / REM {rem}m / 平均心率 {o.get('avg_hr', '-')} bpm)"
+            tr(
+                lang,
+                "latest_sleep",
+                bed=bed,
+                wake=wake,
+                h=dur // 60,
+                m=dur % 60,
+                deep=deep,
+                light=light,
+                rem=rem,
+                hr=o.get("avg_hr", "-"),
+            )
         )
 
     stp_row = conn_fit.execute(
         "SELECT MAX(time) FROM step_record WHERE isDeleted=0"
     ).fetchone()
     if stp_row and stp_row[0]:
-        latest_dt = datetime.fromtimestamp(stp_row[0], TZ_BEIJING)
+        latest_dt = datetime.fromtimestamp(stp_row[0], tz)
         day_start = int(latest_dt.replace(hour=0, minute=0, second=0).timestamp())
         tot_steps, tot_dist, tot_cal = 0, 0, 0.0
         for (val_str,) in conn_fit.execute(
@@ -833,48 +1051,81 @@ def print_latest_summary():
             tot_dist += int(o.get("distance", 0))
             tot_cal += float(o.get("calories", 0.0))
         print(
-            f"🚶 最新单日步数 : {latest_dt.strftime('%Y-%m-%d')} 累计 {tot_steps:,} 步 "
-            f"({tot_dist / 1000:.2f} km, 活动消耗 {tot_cal:.0f} kcal, 截至 {latest_dt.strftime('%H:%M')})"
+            tr(
+                lang,
+                "latest_steps",
+                date=latest_dt.strftime("%Y-%m-%d"),
+                steps=tot_steps,
+                km=tot_dist / 1000,
+                cal=tot_cal,
+                hm=latest_dt.strftime("%H:%M"),
+            )
         )
 
     hs_row = conn_fit.execute(
         "SELECT time, value FROM hearing_health_record WHERE isDeleted=0 ORDER BY time DESC LIMIT 1"
     ).fetchone()
     if hs_row:
-        dt = datetime.fromtimestamp(hs_row[0], TZ_BEIJING).strftime("%Y-%m-%d %H:%M:%S")
+        dt = datetime.fromtimestamp(hs_row[0], tz).strftime("%Y-%m-%d %H:%M:%S")
         high = json.loads(hs_row[1]).get("high", False)
-        print(f"🎧 最新耳机记录 : {dt} (高音量告警: {'是 ⚠️' if high else '否 ✅'})")
+        print(tr(lang, "latest_headset", dt=dt, high=tr(lang, "yes" if high else "no")))
 
     print("=" * 62 + "\n")
     conn_fit.close()
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Mi-Health-Exporter: 小米运动健康云端增量同步与 CSV 导出工具")
-    parser.add_argument("--days", type=int, default=7, help="回溯同步天数 (默认: 7 天；可用 --days 365 请求过去一年，实际范围取决于接口)")
-    parser.add_argument("--login", action="store_true", help="使用小米账号密码交互式登录获取 Token")
+    parser = argparse.ArgumentParser(
+        description="Mi-Health-Exporter: Xiaomi Health Cloud incremental sync & CSV/SQLite exporter"
+    )
+    parser.add_argument("--days", type=int, default=7, help="Lookback days to sync (default: 7)")
+    parser.add_argument("--login", action="store_true", help="Interactive Xiaomi password login")
+    parser.add_argument("--qr", action="store_true", help="Xiaomi QR code login (bypasses password 2FA)")
+    parser.add_argument(
+        "--region",
+        default=os.environ.get("MI_HEALTH_REGION"),
+        help="Xiaomi server region: cn, de, eu, i2, sg, ru, us, or full https:// URL",
+    )
+    parser.add_argument(
+        "--lang",
+        default=os.environ.get("MI_HEALTH_LANG", "en"),
+        help="Output language: en (default) or zh / cn",
+    )
+    parser.add_argument(
+        "--tz",
+        default=os.environ.get("MI_HEALTH_TZ", "local"),
+        help="Timezone for CSV & summary: local (default), utc, beijing, or offset like +01:00 / +8",
+    )
+    parser.add_argument("--no-browser", action="store_true", help="Do not auto-open browser during --qr login")
     args = parser.parse_args()
     if args.days < 1:
-        parser.error("--days 必须是大于 0 的整数")
+        parser.error("--days must be greater than 0")
 
-    if args.login or not TOKEN_FILE.exists():
-        token_data = interactive_xiaomi_login()
+    lang = normalize_lang(args.lang)
+    tz = parse_tz_arg(args.tz)
+
+    if args.qr:
+        token_data = qr_xiaomi_login(region=args.region, lang=lang, open_browser=not args.no_browser)
+    elif args.login or not TOKEN_FILE.exists():
+        token_data = interactive_xiaomi_login(region=args.region, lang=lang)
     else:
         token_data = json.loads(TOKEN_FILE.read_text(encoding="utf-8"))
 
-    print(f"[*] 正在连接小米健康云端 (https://hlth.io.mi.com, userId={token_data.get('userId')})...")
-    client = XiaomiHealthCloudClient(token_data)
+    eff_region = args.region or token_data.get("region")
+    client = XiaomiHealthCloudClient(token_data, region=eff_region, lang=lang)
 
-    print(f"[*] 正在拉取最近 {args.days} 天的云端增量健康数据...")
+    print(tr(lang, "connecting", url=client.base_url, user_id=token_data.get("userId")))
+    print(tr(lang, "pulling", days=args.days))
     sync_stats = sync_from_cloud(client, lookback_days=args.days)
     non_zero = {k: v for k, v in sync_stats.items() if v > 0}
-    print(f"[+] 云端增量拉取完成，写入/更新本地数据库记录: {non_zero}")
+    print(tr(lang, "pulled", stats=non_zero))
 
-    print("[*] 正在导出时区校准后的 analysis/*.csv 文件...")
-    csv_counts = export_all_csvs()
-    print(f"[+] CSV 导出完成: {csv_counts}")
+    tz_label = _format_tz_label(tz)
+    print(tr(lang, "exporting", tz=tz_label))
+    csv_counts = export_all_csvs(tz=tz)
+    print(tr(lang, "exported", counts=csv_counts))
 
-    print_latest_summary()
+    print_latest_summary(tz=tz, lang=lang)
 
 
 if __name__ == "__main__":
